@@ -1,0 +1,20 @@
+# Raw data (large, regenerable via scripts/download_data.R)
+data/raw/*.csv
+data/raw/*.zip
+
+# Quarto build artifacts
+.quarto/
+notebooks/*_files/
+notebooks/*_cache/
+
+# R
+.Rhistory
+.Rdata
+.RData
+.Rapp.history
+.Rproj.user/
+*.Rproj
+
+# OS
+.DS_Store
+Thumbs.db

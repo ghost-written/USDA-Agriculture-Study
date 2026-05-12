@@ -1,0 +1,461 @@
+---
+title: "Section 1 — Describe the Raw Data"
+subtitle: "USDA ERS Farm Income and Wealth Statistics, 2008–2026"
+author: "MGT Project"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    df-print: paged
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    fig.width: 8
+    fig.height: 4.5
+---
+
+## Source and acquisition
+
+All data comes from a single bulk CSV published by USDA ERS: the **February 5, 2026 release** of *Farm Income and Wealth Statistics*, downloaded from <https://www.ers.usda.gov/data-products/farm-income-and-wealth-statistics/data-files-us-and-state-level-farm-income-and-wealth-statistics> (file: `february-5-2026-release.zip` → `FarmIncome_WealthStatisticsData_February2026.csv`).
+
+The proposal listed three "datasets" by ERS report ID:
+
+| Proposal report | ID | What it is | Where it lives in the bulk file |
+|---|---|---|---|
+| Cash receipts by commodity | 4057 | Commodity-level revenue by state-year | rows where `artificialKey` starts with `CR` |
+| Net cash income | 4024 | Aggregate income/expense by state-year | rows where `artificialKey` starts with `FI` |
+| Govt. payments by program | 4050 | Program-level subsidy payments by state-year | rows where `artificialKey` starts with `GP` |
+
+These are three filtered views of the same underlying database. The bulk-file row counts for the `CR`, `FI`, and `GP` prefixes exactly match the proposal's reported observation counts (117,823 / 66,215 / 35,376), confirming the mapping. **No merging is required for Section 1** since each series shares the same `Year × State` spine — they will only need to be joined downstream when constructing the analysis sample.
+
+**Window note.** Feedback on the original proposal flagged that 2017–2026F was too narrow for a credible DID design. The bulk file extends to 1910 for some series, so we have ample room. We retain the full file here so Section 1 reports what the raw source contains. Trimming to a defensible DID window (e.g., 2008–2024, dropping forecast years) belongs in Section 2 — Sample Construction.
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(scales)
+  library(knitr)
+})
+
+theme_set(theme_minimal(base_size = 11))
+
+raw_path <- here::here("data/raw/FarmIncome_WealthStatisticsData_February2026.csv")
+if (!file.exists(raw_path)) {
+  raw_path <- "../data/raw/FarmIncome_WealthStatisticsData_February2026.csv"
+}
+
+dt <- fread(raw_path, encoding = "UTF-8")
+dt[, key_prefix := substr(artificialKey, 1, 2)]
+
+cr <- dt[key_prefix == "CR"]   # Cash receipts by commodity
+fi <- dt[key_prefix == "FI"]   # Net cash income (aggregate)
+gp <- dt[key_prefix == "GP"]   # Govt. payments by program
+
+# Soybean cash receipts (commodity = Soybeans, all-categories row)
+soy <- cr[VariableDescriptionPart1 == "Soybeans" & VariableDescriptionPart2 == "All"]
+
+# Net cash income aggregate (one row per state-year)
+nci <- fi[VariableDescriptionTotal == "Net cash income"]
+
+# Direct government payments total (one row per state-year, the program-total row)
+dgp <- gp[VariableDescriptionPart1 == "Government payments"]
+mfp <- gp[VariableDescriptionPart1 == "Market Facilitation Program"]
+```
+
+The block above defines five working tables we will reference throughout:
+
+- `cr`, `fi`, `gp` — the three raw series in long form
+- `soy` — the soybean cash-receipts series (one row per state-year)
+- `nci` — the net cash income aggregate (one row per state-year)
+- `dgp` — the total government payments aggregate (one row per state-year)
+- `mfp` — Market Facilitation Program payments (post-2018 only)
+
+---
+
+# Series 1 — Cash receipts by commodity (`CR`)
+
+## (a) Dimensions
+
+```{r}
+data.table(
+  measure = c("rows", "columns"),
+  value = c(nrow(cr), ncol(cr))
+) |> kable()
+```
+
+## (b) Unit of observation
+
+Each row is uniquely identified by **Year × State × Commodity (`VariableDescriptionPart1`) × Subcategory (`VariableDescriptionPart2`)**, equivalently by **Year × State × artificialKey**.
+
+```{r}
+n_dup_key <- nrow(cr) - uniqueN(cr, by = c("Year", "State", "artificialKey"))
+data.table(check = "duplicate (Year, State, artificialKey) rows", count = n_dup_key) |> kable()
+```
+
+## (c) Time period
+
+```{r}
+data.table(
+  measure = c("min year", "max year", "n distinct years"),
+  value = c(min(cr$Year), max(cr$Year), uniqueN(cr$Year))
+) |> kable()
+```
+
+The raw series spans 1910–2026. State-level breakdowns begin in 1924; the modern fine-grained commodity decomposition kicks in around 2008. 2025 and 2026 are forecast (`F`) years and contain only US-aggregate rows.
+
+## (d) Cross-sectional unit counts
+
+```{r}
+data.table(
+  unit = c("distinct states (incl. 'US' aggregate)",
+           "distinct states excluding 'US'",
+           "distinct commodities (Part1)",
+           "distinct commodity subcategories (Part2)",
+           "distinct artificialKeys"),
+  count = c(uniqueN(cr$State),
+            uniqueN(cr[State != "US"]$State),
+            uniqueN(cr$VariableDescriptionPart1),
+            uniqueN(cr$VariableDescriptionPart2),
+            uniqueN(cr$artificialKey))
+) |> kable()
+```
+
+Note that **commodity categories are hierarchical** — e.g., `All Commodities` ⊃ `Crops` ⊃ `Oil crops` ⊃ `Soybeans`. Summing across `VariableDescriptionPart1` without filtering will double-count. For the DID outcomes we will work with leaf-level commodities (most importantly, `Soybeans`).
+
+## (e) Summary statistics + DV distribution
+
+The relevant DV from this series is **soybean cash receipts** (state-year-level revenue from soybean sales, in thousands of nominal dollars).
+
+```{r}
+soy_state <- soy[State != "US"]
+soy_state[, .(
+  n = .N,
+  n_zero = sum(Amount == 0, na.rm = TRUE),
+  min = min(Amount, na.rm = TRUE),
+  p25 = quantile(Amount, 0.25, na.rm = TRUE),
+  median = median(Amount, na.rm = TRUE),
+  mean = round(mean(Amount, na.rm = TRUE)),
+  p75 = quantile(Amount, 0.75, na.rm = TRUE),
+  p99 = quantile(Amount, 0.99, na.rm = TRUE),
+  max = max(Amount, na.rm = TRUE)
+)] |> kable(caption = "Soybean cash receipts ($1,000s), state-year observations, all years")
+```
+
+```{r}
+#| fig-cap: "Distribution of soybean cash receipts (state-year, all years, log10 scale; zeros plotted separately)."
+soy_plot <- copy(soy_state)
+soy_plot[, log_amount := ifelse(Amount > 0, log10(Amount), NA_real_)]
+
+ggplot(soy_plot[!is.na(log_amount)], aes(x = log_amount)) +
+  geom_histogram(bins = 40, fill = "#2c7fb8", color = "white") +
+  labs(x = expression(log[10]~"(soybean cash receipts, $1,000s)"),
+       y = "state-year count")
+```
+
+```{r}
+#| fig-cap: "Soybean cash receipts over time, by state (top-15 producers in 2017 highlighted)."
+top15_soy_2017 <- soy_state[Year == 2017][order(-Amount)][1:15, State]
+
+soy_state[, top15 := State %in% top15_soy_2017]
+
+ggplot(soy_state[Year >= 2000], aes(x = Year, y = Amount / 1e6, group = State)) +
+  geom_line(data = soy_state[Year >= 2000 & top15 == FALSE], color = "grey80") +
+  geom_line(data = soy_state[Year >= 2000 & top15 == TRUE], aes(color = State)) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "red") +
+  labs(x = NULL, y = "Soybean cash receipts ($ billions)",
+       caption = "Red dashed line: July 6, 2018 — onset of China's retaliatory tariffs.") +
+  theme(legend.position = "right")
+```
+
+## (f) Data quality
+
+```{r}
+cr[, .(
+  variable = "Amount",
+  n_missing = sum(is.na(Amount)),
+  pct_missing = round(100 * mean(is.na(Amount)), 3),
+  n_zero = sum(Amount == 0, na.rm = TRUE),
+  n_negative = sum(Amount < 0, na.rm = TRUE)
+)] |> kable()
+```
+
+Issues to handle in Section 2:
+
+- **No missing values** in `Amount` across the entire CR series.
+- **"US" aggregate rows coexist with state rows** — must drop `State == "US"` for state-panel analyses to avoid double counting.
+- **Hierarchical commodity codes** — `All Commodities`, `Crops`, `Oil crops`, `Soybeans` are nested. For DID outcomes, work at the leaf (`Soybeans`) and the explicit `All Commodities` aggregate; never sum across the hierarchy.
+- **Forecast years 2025–2026** appear only as US-aggregates (no state breakdown). Treat separately or drop.
+- **Nominal dollars.** A `ChainType_GDP_Deflator` column is supplied per row; for real-dollar comparisons across the 2008–2024 window, divide by the deflator. This is a transformation for Section 2, not a Section 1 fix.
+
+---
+
+# Series 2 — Net cash income (`FI`)
+
+## (a) Dimensions
+
+```{r}
+data.table(measure = c("rows", "columns"), value = c(nrow(fi), ncol(fi))) |> kable()
+```
+
+## (b) Unit of observation
+
+Each row is uniquely identified by **Year × State × income-component (`artificialKey`)**. The income components break out into three top-level groupings via `VariableDescriptionPart1`:
+
+```{r}
+fi[, .N, by = VariableDescriptionPart1][order(-N)] |> kable()
+```
+
+The headline "Net cash income" appears as `VariableDescriptionTotal == "Net cash income"` (under `Part1 == "Net income"`), one row per state-year — this is the **primary dependent variable** for the DID design.
+
+```{r}
+n_dup_nci <- nrow(nci) - uniqueN(nci, by = c("Year", "State"))
+data.table(check = "duplicate (Year, State) rows in Net cash income aggregate", count = n_dup_nci) |> kable()
+```
+
+## (c) Time period
+
+```{r}
+data.table(
+  measure = c("FI series min year", "FI series max year",
+              "Net cash income aggregate min year", "Net cash income aggregate max year"),
+  value = c(min(fi$Year), max(fi$Year), min(nci$Year), max(nci$Year))
+) |> kable()
+```
+
+State-level net cash income exists continuously from 1949 onward. The 2008–2024 window the DID design will use is well inside the dense-coverage period.
+
+## (d) Cross-sectional unit counts
+
+```{r}
+data.table(
+  unit = c("distinct states (incl. 'US')",
+           "distinct income components (Part1)",
+           "distinct income components (Total label)"),
+  count = c(uniqueN(fi$State), uniqueN(fi$VariableDescriptionPart1),
+            uniqueN(fi$VariableDescriptionTotal))
+) |> kable()
+```
+
+## (e) Summary statistics + DV distribution
+
+```{r}
+nci_state <- nci[State != "US"]
+nci_state[, .(
+  n = .N,
+  min = min(Amount, na.rm = TRUE),
+  p25 = quantile(Amount, 0.25, na.rm = TRUE),
+  median = median(Amount, na.rm = TRUE),
+  mean = round(mean(Amount, na.rm = TRUE)),
+  p75 = quantile(Amount, 0.75, na.rm = TRUE),
+  p99 = quantile(Amount, 0.99, na.rm = TRUE),
+  max = max(Amount, na.rm = TRUE),
+  n_negative = sum(Amount < 0)
+)] |> kable(caption = "Net cash income ($1,000s), state-year observations, all years")
+```
+
+```{r}
+#| fig-cap: "Distribution of net cash income (state-year, 2008-2024)."
+ggplot(nci_state[Year >= 2008 & Year <= 2024], aes(x = Amount / 1e6)) +
+  geom_histogram(bins = 50, fill = "#2c7fb8", color = "white") +
+  scale_x_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = "Net cash income (state-year, $ billions)", y = "count")
+```
+
+```{r}
+#| fig-cap: "Net cash income over time: soybean-heavy states (top quintile of 2017 soybean share of crop receipts) vs. the rest."
+# crude treated/control split for the preview figure only — Section 2 will formalize this
+crops_2017 <- cr[Year == 2017 & State != "US" & VariableDescriptionPart1 == "Crops" &
+                   VariableDescriptionPart2 == "All", .(state_crops = Amount), by = State]
+soy_2017 <- soy[Year == 2017 & State != "US", .(state_soy = Amount), by = State]
+share <- merge(crops_2017, soy_2017, by = "State")[, soy_share := state_soy / state_crops]
+treated_states <- share[soy_share >= quantile(soy_share, 0.8, na.rm = TRUE), State]
+
+panel <- nci_state[, group := fifelse(State %in% treated_states, "Soybean-heavy (top 20% 2017 share)", "Other states")]
+agg <- panel[Year >= 2008 & Year <= 2024, .(mean_nci = mean(Amount) / 1e6), by = .(Year, group)]
+
+ggplot(agg, aes(x = Year, y = mean_nci, color = group)) +
+  geom_line(linewidth = 1.1) +
+  geom_point() +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "red") +
+  scale_color_manual(values = c("Soybean-heavy (top 20% 2017 share)" = "#d95f02",
+                                "Other states" = "#1b9e77")) +
+  labs(x = NULL, y = "Mean state net cash income ($ billions)",
+       color = NULL,
+       caption = "Preview only — definitive treatment/control split is in Section 2. Red dashed line: July 2018 tariff onset.") +
+  theme(legend.position = "top")
+```
+
+## (f) Data quality
+
+```{r}
+fi[, .(variable = "Amount",
+       n_missing = sum(is.na(Amount)),
+       pct_missing = round(100 * mean(is.na(Amount)), 3),
+       n_negative = sum(Amount < 0, na.rm = TRUE))] |> kable()
+```
+
+- **No missing `Amount` values.**
+- Some `Amount` values are **negative** — expected for `Net income` rows when production expenses exceed gross income in a bad year; not an error.
+- "US" aggregate again coexists with state rows — drop for state panel.
+- 2025–2026 are US-only forecast rows (17 rows/year).
+
+---
+
+# Series 3 — Government payments by program (`GP`)
+
+## (a) Dimensions
+
+```{r}
+data.table(measure = c("rows", "columns"), value = c(nrow(gp), ncol(gp))) |> kable()
+```
+
+## (b) Unit of observation
+
+Each row is uniquely identified by **Year × State × Program (`VariableDescriptionPart1`)**, equivalently **Year × State × artificialKey**.
+
+```{r}
+n_dup_gp <- nrow(gp) - uniqueN(gp, by = c("Year", "State", "artificialKey"))
+data.table(check = "duplicate (Year, State, artificialKey) rows", count = n_dup_gp) |> kable()
+```
+
+The 25 distinct programs in this series are listed below; the **total** of all federal payments to a state-year is the row where `Part1 == "Government payments"`.
+
+```{r}
+gp[, .N, by = VariableDescriptionPart1][order(-N)] |> kable()
+```
+
+## (c) Time period
+
+```{r}
+data.table(
+  measure = c("GP series min year", "GP series max year",
+              "Govt. payments total: min year of full 51-state coverage",
+              "Market Facilitation Program: first year",
+              "Market Facilitation Program: last full state-coverage year"),
+  value = c(min(gp$Year), max(gp$Year),
+            min(gp[VariableDescriptionPart1 == "Government payments"][, .N, by = Year][N >= 51, Year]),
+            min(mfp$Year),
+            max(mfp[State != "US", Year]))
+) |> kable()
+```
+
+A critical fact for the design: **the Market Facilitation Program first appears in 2018** — the program was created by USDA *in response to* China's retaliatory tariffs. So this variable is structurally absent in the pre-treatment period and structurally present in the post-treatment period. For the DID, MFP is best treated as a *mediator/offset outcome* rather than a confound.
+
+## (d) Cross-sectional unit counts
+
+```{r}
+data.table(
+  unit = c("distinct states (incl. 'US')",
+           "distinct programs",
+           "distinct artificialKeys"),
+  count = c(uniqueN(gp$State), uniqueN(gp$VariableDescriptionPart1),
+            uniqueN(gp$artificialKey))
+) |> kable()
+```
+
+## (e) Summary statistics + DV distribution
+
+Two key outcomes from this series:
+
+1. **Total direct government payments** per state-year (`Part1 == "Government payments"`) — measures total subsidy offset.
+2. **Market Facilitation Program payments** per state-year — the specific tariff-aid program.
+
+```{r}
+dgp_state <- dgp[State != "US"]
+mfp_state <- mfp[State != "US"]
+
+rbind(
+  dgp_state[, .(
+    series = "All government payments",
+    n = .N,
+    median = median(Amount, na.rm = TRUE),
+    mean = round(mean(Amount, na.rm = TRUE)),
+    p99 = quantile(Amount, 0.99, na.rm = TRUE),
+    max = max(Amount, na.rm = TRUE)
+  )],
+  mfp_state[, .(
+    series = "Market Facilitation Program",
+    n = .N,
+    median = median(Amount, na.rm = TRUE),
+    mean = round(mean(Amount, na.rm = TRUE)),
+    p99 = quantile(Amount, 0.99, na.rm = TRUE),
+    max = max(Amount, na.rm = TRUE)
+  )]
+) |> kable(caption = "Government payment outcomes ($1,000s), state-year, all available years")
+```
+
+```{r}
+#| fig-cap: "Distribution of total direct government payments (state-year, 2008-2024)."
+ggplot(dgp_state[Year >= 2008 & Year <= 2024], aes(x = Amount / 1e3)) +
+  geom_histogram(bins = 40, fill = "#2c7fb8", color = "white") +
+  scale_x_continuous(labels = label_dollar(suffix = "M")) +
+  labs(x = "Total govt payments to state ($ millions)", y = "count")
+```
+
+```{r}
+#| fig-cap: "Total direct government payments, soybean-heavy states vs. others (preview)."
+panel_gp <- dgp_state[, group := fifelse(State %in% treated_states,
+                                          "Soybean-heavy", "Other states")]
+agg_gp <- panel_gp[Year >= 2008 & Year <= 2024, .(mean_gp = mean(Amount) / 1e3), by = .(Year, group)]
+
+ggplot(agg_gp, aes(x = Year, y = mean_gp, color = group)) +
+  geom_line(linewidth = 1.1) +
+  geom_point() +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "red") +
+  scale_color_manual(values = c("Soybean-heavy" = "#d95f02", "Other states" = "#1b9e77")) +
+  scale_y_continuous(labels = label_dollar(suffix = "M")) +
+  labs(x = NULL, y = "Mean total govt payments per state",
+       color = NULL,
+       caption = "Preview only. Red dashed line: July 2018 tariff onset.") +
+  theme(legend.position = "top")
+```
+
+## (f) Data quality
+
+```{r}
+gp[, .(variable = "Amount",
+       n_missing = sum(is.na(Amount)),
+       pct_missing = round(100 * mean(is.na(Amount)), 3),
+       n_zero = sum(Amount == 0, na.rm = TRUE),
+       n_negative = sum(Amount < 0, na.rm = TRUE))] |> kable()
+```
+
+- **No missing `Amount`.**
+- **Many structural zeros** are expected — most programs are commodity-specific (e.g., cotton, dairy, tobacco) and most states do not receive them. This is *correct* coverage, not missingness.
+- **Program panel is unbalanced over time** — programs enter and exit as farm bills change (Production Flexibility Contracts pre-2002, ACRE 2009–2013, MFP 2018+, etc.). For DID outcomes, aggregate to the program-total ("Government payments" row) to avoid composition shifts; analyze MFP separately as the tariff-offset mediator.
+- **Forecast 2025–2026** are US-aggregate only.
+
+---
+
+# Cross-series sanity check
+
+All three series share the same `Year × State` spine, so they will eventually be joined into a state-year panel. The check below confirms the state list is consistent.
+
+```{r}
+cross <- data.table(
+  series = c("CR", "FI", "GP"),
+  n_distinct_states = c(uniqueN(cr$State), uniqueN(fi$State), uniqueN(gp$State)),
+  has_US_aggregate = c("US" %in% cr$State, "US" %in% fi$State, "US" %in% gp$State),
+  min_year = c(min(cr$Year), min(fi$Year), min(gp$Year)),
+  max_year = c(max(cr$Year), max(fi$Year), max(gp$Year))
+)
+kable(cross)
+```
+
+# Summary of decisions deferred to Section 2
+
+Section 1 deliberately reports the raw file as-is. The choices below are flagged for Section 2 — Sample Construction:
+
+1. **Drop `State == "US"` aggregate rows** when building state panels.
+2. **Drop or separately treat forecast years 2025–2026** (US-aggregate only).
+3. **Choose a sample window.** Candidates: 2008–2024 (matches CR fine-grained coverage), 2013–2024 (post-2014-Farm-Bill, cleaner DID pre-period), or 2014–2024. Trade-off is statistical power vs. parallel-trends contamination from 2008 crash and 2014 Farm Bill.
+4. **Deflate nominal dollars** using the supplied `ChainType_GDP_Deflator` for real-dollar comparisons.
+5. **Define treatment intensity** — continuous soybean share of state cash receipts (pre-2018 baseline) vs. a binary top-decile/quintile cutoff.
+6. **Decide control restrictions** — drop states that experience their own large idiosyncratic shocks (e.g., California wildfires, hurricane-affected states), per the Plan of Attack's advice.
+7. **Hierarchical-commodity discipline** — pin analyses to leaf commodities (`Soybeans`) and explicit aggregates (`All Commodities`); never sum across the hierarchy.
