@@ -2,6 +2,9 @@
 data/raw/*.csv
 data/raw/*.zip
 
+# derived data
+data/analysis/
+
 # Quarto build artifacts
 .quarto/
 notebooks/*_files/
