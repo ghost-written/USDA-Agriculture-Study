@@ -1,0 +1,678 @@
+---
+title: "Section 2 — Sample Construction Plan"
+subtitle: "China Tariffs and U.S. Farm Income: DID Analysis"
+author: "MGT Project"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    code-fold: true
+    df-print: paged
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    fig.width: 8
+    fig.height: 4.5
+---
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(scales)
+  library(knitr)
+})
+
+theme_set(theme_minimal(base_size = 11))
+
+raw_path <- here::here("data/raw/FarmIncome_WealthStatisticsData_February2026.csv")
+if (!file.exists(raw_path)) {
+  raw_path <- "../data/raw/FarmIncome_WealthStatisticsData_February2026.csv"
+}
+
+dt <- fread(raw_path, encoding = "UTF-8")
+dt[, key_prefix := substr(artificialKey, 1, 2)]
+
+cr  <- dt[key_prefix == "CR"]
+fi  <- dt[key_prefix == "FI"]
+gp  <- dt[key_prefix == "GP"]
+
+# Leaf-level soybean cash receipts
+soy <- cr[VariableDescriptionPart1 == "Soybeans" & VariableDescriptionPart2 == "All"]
+
+# Crop receipts aggregate (needed for soybean share calculation)
+crop_cr <- cr[VariableDescriptionPart1 == "Crops" & VariableDescriptionPart2 == "All"]
+
+# Net cash income (one row per state-year)
+nci <- fi[VariableDescriptionTotal == "Net cash income"]
+
+# Total direct government payments (one row per state-year)
+dgp <- gp[VariableDescriptionPart1 == "Government payments"]
+
+# Market Facilitation Program (tariff-offset program, post-2018 only)
+mfp <- gp[VariableDescriptionPart1 == "Market Facilitation Program"]
+```
+
+> **Road map.** This notebook documents every decision that maps the raw USDA bulk file
+> into the analysis-ready panel used for the DID design. Each subsection corresponds
+> directly to the lettered rubric items (a–g). For every filter, the number of observations
+> removed is reported. For every constructed variable, the exact construction logic is stated.
+> Nothing in the Section 3 analysis will deviate from what is specified here without
+> explicit justification.
+
+---
+
+## (a) Sample window
+
+### Decision: 2008–2024
+
+**Why 2008?** The cash-receipts series (`CR`) gains its fine-grained commodity breakdown —
+including a dedicated `Soybeans / All` leaf row — around 2008. Earlier years carry only
+coarser commodity groupings and cannot produce a reliable pre-tariff soybean-share
+treatment intensity. Anchoring at 2008 also provides a full decade of pre-treatment
+observations (2008–2017), which is ample for parallel-trends testing.
+
+**Why not start earlier?** Before 2008 the `Soybeans` leaf is sparse or absent for many
+states, which would produce missing treatment-intensity values and artificially inflate
+structural zeros in the dependent variable. The cost of going back further exceeds the
+benefit.
+
+**Why 2024?** Years 2025 and 2026 are USDA forecast (`F`) values that exist only as
+US-aggregate rows — no state breakdown is provided. They cannot contribute to a
+state-level panel and are dropped entirely.
+
+**Structural breaks and how we handle each:**
+
+| Break | Period | Handling |
+|---|---|---|
+| 2008 financial crisis | 2008–2009 | Retained. Simultaneous aggregate shock — does not create differential pre-trends between soybean vs. non-soybean states. Robustness check: re-run dropping 2008–2009. |
+| 2014 Farm Bill | 2014 | Retained. New ARC/PLC subsidy formulas affect all states; year fixed effects absorb any common level shift. |
+| China retaliatory tariffs | July 6, 2018 onward | **Treatment onset.** The entire design is built around this event. Annual data → Year 2018 is coded as the first treated year. |
+| Market Facilitation Program | 2018–2019 | Treated as a *mediator/outcome*, not a confounder. Created in direct response to the tariffs; analyzed as a separate DV in Section 3. |
+| COVID-19 + CFAP payments | 2020–2021 | Retained but flagged. CFAP payments inflate total government payments in exactly the post-tariff period. Year fixed effects absorb common shocks; robustness check drops 2020–2021. |
+
+```{r window_filter}
+# Record pre-filter counts
+pre_window_nci <- nrow(nci)
+pre_window_soy <- nrow(soy)
+pre_window_dgp <- nrow(dgp)
+
+cr      <- cr[Year >= 2008 & Year <= 2024]
+fi      <- fi[Year >= 2008 & Year <= 2024]
+gp      <- gp[Year >= 2008 & Year <= 2024]
+soy     <- soy[Year >= 2008 & Year <= 2024]
+crop_cr <- crop_cr[Year >= 2008 & Year <= 2024]
+nci     <- nci[Year >= 2008 & Year <= 2024]
+dgp     <- dgp[Year >= 2008 & Year <= 2024]
+mfp     <- mfp[Year >= 2008 & Year <= 2024]
+
+data.table(
+  series      = c("NCI (FI prefix)", "Soybean receipts (CR prefix)", "Govt payments (GP prefix)"),
+  before      = c(pre_window_nci, pre_window_soy, pre_window_dgp),
+  after       = c(nrow(nci), nrow(soy), nrow(dgp)),
+  dropped     = c(pre_window_nci - nrow(nci),
+                  pre_window_soy - nrow(soy),
+                  pre_window_dgp - nrow(dgp)),
+  pct_dropped = round(100 * c(pre_window_nci - nrow(nci),
+                               pre_window_soy - nrow(soy),
+                               pre_window_dgp - nrow(dgp)) /
+                        c(pre_window_nci, pre_window_soy, pre_window_dgp), 1)
+) |> kable(caption = "Filter 1 — restrict to 2008–2024 (key series)")
+```
+
+---
+
+## (b) Other sample restrictions
+
+### Restriction 1: Drop the US-aggregate row
+
+The bulk file includes a pseudo-state `"US"` that aggregates all 50 states plus D.C.
+Including it in a state-level panel would double-count every observation. It is dropped
+from all series.
+
+```{r drop_us}
+pre_us_nci <- nrow(nci); pre_us_soy <- nrow(soy); pre_us_dgp <- nrow(dgp)
+
+cr      <- cr[State != "US"]
+soy     <- soy[State != "US"]
+crop_cr <- crop_cr[State != "US"]
+nci     <- nci[State != "US"]
+dgp     <- dgp[State != "US"]
+mfp     <- mfp[State != "US"]
+
+data.table(
+  series      = c("NCI", "Soybean receipts", "Govt payments"),
+  before      = c(pre_us_nci, pre_us_soy, pre_us_dgp),
+  after       = c(nrow(nci), nrow(soy), nrow(dgp)),
+  dropped     = c(pre_us_nci - nrow(nci),
+                  pre_us_soy - nrow(soy),
+                  pre_us_dgp - nrow(dgp)),
+  pct_dropped = round(100 * c(pre_us_nci - nrow(nci),
+                               pre_us_soy - nrow(soy),
+                               pre_us_dgp - nrow(dgp)) /
+                        c(pre_us_nci, pre_us_soy, pre_us_dgp), 1)
+) |> kable(caption = "Filter 2 — drop State == 'US' aggregate row")
+```
+
+### Restriction 2: Drop Alaska and Hawaii
+
+Alaska and Hawaii have farm economies that are structurally incomparable to the
+contiguous states: different commodity mixes, different export infrastructure, and
+negligible direct exposure to U.S.–China soybean trade. Including them would inject
+heterogeneous treatment effects and potentially undermine the parallel-trends assumption.
+This restriction is tied directly to the research question — it is not a convenience drop.
+
+```{r drop_noncontiguous}
+exclude_states <- c("Alaska", "Hawaii")
+
+pre_ak_nci <- nrow(nci); pre_ak_soy <- nrow(soy); pre_ak_dgp <- nrow(dgp)
+
+cr      <- cr[!State %in% exclude_states]
+soy     <- soy[!State %in% exclude_states]
+crop_cr <- crop_cr[!State %in% exclude_states]
+nci     <- nci[!State %in% exclude_states]
+dgp     <- dgp[!State %in% exclude_states]
+mfp     <- mfp[!State %in% exclude_states]
+
+data.table(
+  series      = c("NCI", "Soybean receipts", "Govt payments"),
+  before      = c(pre_ak_nci, pre_ak_soy, pre_ak_dgp),
+  after       = c(nrow(nci), nrow(soy), nrow(dgp)),
+  dropped     = c(pre_ak_nci - nrow(nci),
+                  pre_ak_soy - nrow(soy),
+                  pre_ak_dgp - nrow(dgp)),
+  pct_dropped = round(100 * c(pre_ak_nci - nrow(nci),
+                               pre_ak_soy - nrow(soy),
+                               pre_ak_dgp - nrow(dgp)) /
+                        c(pre_ak_nci, pre_ak_soy, pre_ak_dgp), 1)
+) |> kable(caption = "Filter 3 — drop Alaska and Hawaii")
+```
+
+After all restrictions the analysis sample covers
+**`r uniqueN(nci$State)` states × `r uniqueN(nci$Year)` years =
+`r nrow(nci)` state-year observations.**
+
+---
+
+## (c) Dependent variable integrity
+
+We have three dependent variables: (1) **net cash income**, (2) **soybean cash receipts**,
+and (3) **total direct government payments**. For each we check: missingness, implausible
+values, negative values, outliers via p95/p99, and visual trend for signs of reporting
+drift or structural breaks. All amounts are still in nominal dollars here; deflation is
+documented in (d) as a transformation.
+
+### DV 1 — Net cash income
+
+```{r dv1_check}
+nci[, .(
+  n          = .N,
+  n_missing  = sum(is.na(Amount)),
+  n_negative = sum(Amount < 0),
+  pct_neg    = round(100 * mean(Amount < 0), 1),
+  min        = round(min(Amount)),
+  p5         = round(quantile(Amount, 0.05)),
+  p95        = round(quantile(Amount, 0.95)),
+  p99        = round(quantile(Amount, 0.99)),
+  max        = round(max(Amount))
+)] |> kable(caption = "Net cash income: integrity check (nominal $1,000s)")
+```
+
+```{r dv1_trend, fig.cap="Net cash income by state, 2008-2024. Used to detect anomalous spikes or reporting breaks."}
+ggplot(nci, aes(x = Year, y = Amount / 1e6, group = State)) +
+  geom_line(color = "grey70", alpha = 0.6) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "firebrick") +
+  scale_y_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = NULL, y = "Net cash income ($ billions)",
+       caption = "Each line = one state. Red dashed line: 2018 tariff onset.")
+```
+
+**Findings and decision:**
+
+- **No missing values.**
+- **Negative values are economically correct.** Net cash income turns negative when
+  production expenses exceed gross revenue (drought, commodity-price collapse). These
+  are not errors; retaining them is essential for measuring the full income effect of
+  the tariffs.
+- **Outlier check (p95/p99).** The right tail is driven by large-farm states (Iowa,
+  Illinois, Kansas) — precisely the states that are most soybean-dependent. Winsorizing
+  would mechanically remove the variation most central to identifying the treatment
+  effect. **Decision: no winsorization of NCI.**
+- **Contingency.** If the trend plot reveals a suspicious single-state-year spike that
+  looks like a data-entry error rather than genuine production variation, we will flag
+  that observation, drop it, and report both raw and dropped-outlier estimates side by
+  side.
+- **No anomalous reporting drift** is visible in the trend plot beyond the
+  commodity-price collapse of 2015–2016 and the post-COVID recovery — both real
+  economic events.
+
+### DV 2 — Soybean cash receipts
+
+```{r dv2_check}
+soy[, .(
+  n         = .N,
+  n_missing = sum(is.na(Amount)),
+  n_zero    = sum(Amount == 0),
+  pct_zero  = round(100 * mean(Amount == 0), 1),
+  min       = round(min(Amount)),
+  p5        = round(quantile(Amount, 0.05)),
+  p95       = round(quantile(Amount, 0.95)),
+  p99       = round(quantile(Amount, 0.99)),
+  max       = round(max(Amount))
+)] |> kable(caption = "Soybean cash receipts: integrity check (nominal $1,000s)")
+```
+
+```{r dv2_zero_states}
+zero_soy_states <- soy[Amount == 0, unique(State)]
+cat("States with at least one zero soybean receipt year:\n")
+cat(paste(sort(zero_soy_states), collapse = ", "), "\n")
+```
+
+```{r dv2_trend, fig.cap="Soybean cash receipts by state, 2008-2024. Top 5 producers highlighted; post-2018 dip in soybean-belt states visible."}
+top5_soy <- soy[Year == 2017][order(-Amount)][1:5, State]
+soy[, highlight := fifelse(State %in% top5_soy, State, "Other")]
+
+ggplot(soy, aes(x = Year, y = Amount / 1e6, group = State)) +
+  geom_line(data = soy[highlight == "Other"], color = "grey80") +
+  geom_line(data = soy[highlight != "Other"], aes(color = highlight), linewidth = 1) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "firebrick") +
+  scale_y_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = NULL, y = "Soybean cash receipts ($ billions)", color = NULL,
+       caption = "Top 5 states by 2017 soybean receipts highlighted. Red dashed: 2018 tariff onset.") +
+  theme(legend.position = "top")
+```
+
+**Findings and decision:**
+
+- **No missing values.**
+- **Structural zeros are correct.** States that produce no soybeans genuinely have $0
+  receipts — these are not miscoded NAs. They will receive `soy_share ≈ 0`, which
+  appropriately down-weights them in the continuous-treatment specification.
+- **Outlier check.** The right tail is the Corn Belt states (Iowa, Illinois, Indiana,
+  Ohio, Minnesota). Their large soybean receipts are economically real and are the
+  variation we want to exploit. **Decision: no winsorization of soybean receipts.**
+- The visible dip in top soybean states after 2018 provides preliminary visual support
+  for the hypothesis. This does not yet establish causality — control states may have
+  dipped too — which the DID is designed to isolate.
+
+### DV 3 — Total direct government payments
+
+```{r dv3_check}
+dgp[, .(
+  n          = .N,
+  n_missing  = sum(is.na(Amount)),
+  n_zero     = sum(Amount == 0),
+  n_negative = sum(Amount < 0),
+  min        = round(min(Amount)),
+  p5         = round(quantile(Amount, 0.05)),
+  p95        = round(quantile(Amount, 0.95)),
+  p99        = round(quantile(Amount, 0.99)),
+  max        = round(max(Amount))
+)] |> kable(caption = "Total govt payments: integrity check (nominal $1,000s)")
+```
+
+```{r dv3_trend, fig.cap="Total direct government payments by state, 2008-2024. CFAP Covid spike visible at 2020."}
+ggplot(dgp, aes(x = Year, y = Amount / 1e3, group = State)) +
+  geom_line(color = "grey70", alpha = 0.6) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "firebrick") +
+  geom_vline(xintercept = 2020, linetype = "dotted", color = "#e08020") +
+  scale_y_continuous(labels = label_dollar(suffix = "M")) +
+  labs(x = NULL, y = "Total govt payments per state ($ millions)",
+       caption = "Red dashed: 2018 tariff onset. Orange dotted: 2020 COVID/CFAP. Each line = one state.")
+```
+
+**Findings and decision:**
+
+- **No missing values; no negative values.**
+- **The 2020–2021 CFAP spike** is clearly visible. These COVID-relief payments are
+  real dollars but are unrelated to the tariffs and would inflate any
+  post-2018 government-payment estimate if left unaddressed. We will include year fixed
+  effects in the main specification to absorb this common shock, and will run a
+  robustness check dropping 2020–2021.
+- **Outlier check (p99).** The p99 is elevated by large states receiving large CFAP
+  payments in 2020. **Decision: no winsorization in the main specification**, because
+  the 2020 spike is a real program payment, not a data error. A robustness check
+  winsorizing at the 95th percentile will be reported in Section 3 given the unusual
+  size of the CFAP-driven right tail.
+- **Contingency.** If any state-year shows total government payments exceeding total
+  gross farm income (implausible), that observation will be excluded and documented.
+  No such cases are anticipated given Section 1's quality checks.
+
+---
+
+## (d) Independent variable integrity
+
+### Key IV: `soy_share` — pre-tariff soybean exposure
+
+**Construction.** For each state, we compute the average soybean cash receipts divided
+by average total crop cash receipts over **2015–2017** (the three years immediately
+before the tariff onset):
+
+$$\text{soy\_share}_s = \frac{\bar{y}^{\text{soy}}_{s,\,2015\text{–}2017}}{\bar{y}^{\text{crops}}_{s,\,2015\text{–}2017}}$$
+
+This produces a **single pre-determined scalar per state** that does not vary over time.
+
+**Why 2015–2017?** Using the three most recent pre-tariff years minimizes the influence
+of older commodity-price cycles while averaging out year-to-year weather shocks. A
+single year (2017) would be sensitive to one anomalous harvest; going back to 2008
+would mix in the commodity-boom years and the 2014 Farm Bill transition.
+
+**Why crop receipts as denominator (not all receipts)?** Soybeans compete directly with
+other crops for acreage. The crop-receipts denominator measures the *relative* importance
+of soybeans within a state's crop portfolio — the relevant exposure concept for the tariff
+shock. Using total commodity receipts (including livestock) would dilute soybean exposure
+in livestock-heavy states, understating their trade vulnerability.
+
+**Why time-invariant?** A pre-determined treatment intensity cannot be reverse-caused
+by the tariffs (which had not yet occurred). Using a post-2018 soy share would confound
+the treatment measure with the very outcome we aim to estimate.
+
+```{r construct_soy_share}
+soy_pre  <- soy[Year %in% 2015:2017,
+                .(mean_soy  = mean(Amount, na.rm = TRUE)), by = State]
+crop_pre <- crop_cr[Year %in% 2015:2017,
+                    .(mean_crop = mean(Amount, na.rm = TRUE)), by = State]
+
+treatment <- merge(soy_pre, crop_pre, by = "State")
+treatment[mean_crop == 0 | is.na(mean_crop), mean_crop := NA_real_]
+treatment[, soy_share := mean_soy / mean_crop]
+
+# Integrity checks
+treatment[, .(
+  n_states        = .N,
+  n_missing_share = sum(is.na(soy_share)),
+  n_above_1       = sum(soy_share > 1, na.rm = TRUE),  # impossible if hierarchy correct
+  min             = round(min(soy_share, na.rm = TRUE), 4),
+  p25             = round(quantile(soy_share, 0.25, na.rm = TRUE), 4),
+  median          = round(median(soy_share, na.rm = TRUE), 4),
+  p75             = round(quantile(soy_share, 0.75, na.rm = TRUE), 4),
+  max             = round(max(soy_share, na.rm = TRUE), 4)
+)] |> kable(caption = "soy_share integrity check (2015-2017 avg)")
+```
+
+```{r soy_share_implausible}
+# Flag soy_share > 1 (would mean soybean receipts exceed ALL crop receipts — impossible)
+if (any(treatment$soy_share > 1, na.rm = TRUE)) {
+  cat("WARNING: soy_share > 1 detected — review commodity hierarchy filtering.\n")
+  print(treatment[soy_share > 1])
+} else {
+  cat("PASS: No soy_share values exceed 1. Commodity hierarchy filtering is correct.\n")
+}
+```
+
+```{r soy_share_dist, fig.cap="Distribution of pre-tariff soybean share. Bimodal: soybean-belt vs. all other states."}
+ggplot(treatment, aes(x = soy_share)) +
+  geom_histogram(bins = 20, fill = "#d95f02", color = "white") +
+  scale_x_continuous(labels = label_percent()) +
+  labs(x = "Soybean share of crop receipts (2015–2017 avg)", y = "number of states")
+```
+
+```{r soy_share_ranked}
+setorder(treatment, -soy_share)
+treatment[, .(State,
+              mean_soy_M  = round(mean_soy  / 1e3, 1),
+              mean_crop_M = round(mean_crop / 1e3, 1),
+              soy_share   = round(soy_share, 3))] |>
+  kable(caption = "All states ranked by pre-tariff soybean share (receipts in $M)",
+        col.names = c("State","Avg soy receipts ($M)","Avg crop receipts ($M)","Soy share"))
+```
+
+### Binary treatment flag: `treated_binary`
+
+For the binary-DID robustness specification, we code states in the **top quartile**
+of `soy_share` as `treated_binary = 1` and states in the **bottom quartile** as `0`.
+The middle two quartiles are set to `NA` and excluded from the binary specification
+(but retained in the continuous-share specification). Restricting to the extremes
+sharpens the treated vs. control contrast and makes the parallel-trends assumption most
+plausible — the two groups are unambiguously different in soybean dependence.
+
+```{r binary_treatment}
+q75 <- quantile(treatment$soy_share, 0.75, na.rm = TRUE)
+q25 <- quantile(treatment$soy_share, 0.25, na.rm = TRUE)
+
+treatment[, treated_binary := fcase(
+  soy_share >= q75, 1L,
+  soy_share <= q25, 0L,
+  default = NA_integer_
+)]
+
+data.table(
+  group    = c("Treated (top quartile)",
+               "Control (bottom quartile)",
+               "Excluded middle (binary spec only)"),
+  cutoff   = c(paste0("soy_share >= ", round(q75, 3)),
+               paste0("soy_share <= ", round(q25, 3)),
+               "between"),
+  n_states = c(sum(treatment$treated_binary == 1, na.rm = TRUE),
+               sum(treatment$treated_binary == 0, na.rm = TRUE),
+               sum(is.na(treatment$treated_binary)))
+) |> kable(caption = "Binary treatment / control split")
+
+cat("Treated states (top quartile):\n")
+cat(paste(sort(treatment[treated_binary == 1, State]), collapse = ", "), "\n\n")
+cat("Control states (bottom quartile):\n")
+cat(paste(sort(treatment[treated_binary == 0, State]), collapse = ", "), "\n")
+```
+
+### Key IV: `post` dummy
+
+`post = 1` for Year ≥ 2018, `post = 0` for Year ≤ 2017. The tariffs took effect
+July 6, 2018. Because the data is **annual**, all of 2018 is coded as post-treatment.
+This is a slight misclassification for the first half of calendar year 2018, but since
+annual farm income reflects the full growing and marketing season — and the tariff hit
+at planting time — a full-year 2018 coding is both conventional and substantively
+defensible. An alternative that codes 2019 as the first fully treated year will be tested
+as a robustness check in Section 3.
+
+```{r post_check}
+data.table(
+  years_coded         = c("2008–2017 (post = 0)", "2018–2024 (post = 1)"),
+  n_years             = c(10L, 7L),
+  n_state_year_rows   = c(nrow(nci[Year <= 2017]), nrow(nci[Year >= 2018]))
+) |> kable(caption = "post dummy: coverage check")
+```
+
+### GDP deflator
+
+All `Amount` values are nominal dollars. We deflate to **real 2017 dollars** using the
+`ChainType_GDP_Deflator` column supplied per row in the bulk file.
+Transformation: `Amount_real = Amount / (ChainType_GDP_Deflator / 100)`.
+
+```{r deflator_check}
+nci[, .(
+  n_present    = sum(!is.na(ChainType_GDP_Deflator) & ChainType_GDP_Deflator != 0),
+  n_missing    = sum(is.na(ChainType_GDP_Deflator) | ChainType_GDP_Deflator == 0),
+  deflator_min = round(min(ChainType_GDP_Deflator, na.rm = TRUE), 2),
+  deflator_max = round(max(ChainType_GDP_Deflator, na.rm = TRUE), 2)
+)] |> kable(caption = "GDP deflator availability check (NCI series)")
+```
+
+The deflator is a national-level index identical across states within a year, so
+applying it produces valid cross-year comparisons. Rows with a missing or zero deflator
+would produce `NA` real amounts and be excluded from regressions with a warning.
+
+---
+
+## (e) Aggregation
+
+No aggregation is required. The USDA data is already at the **state × year** level,
+which is the unit of analysis for the DID design. The `CR` series contains finer
+sub-commodity rows, but we access only pre-computed leaf rows (`Soybeans / All`) and
+explicit aggregate rows (`Crops / All`), both of which are already at state-year
+granularity.
+
+---
+
+## (f) Data merging
+
+The three series share the same `Year × State` spine from a single bulk file.
+We use the NCI table as the base (one row per state-year) and left-join soybean
+receipts, government payments, MFP payments, and the time-invariant treatment scalars.
+
+```{r merge_panel}
+panel <- copy(nci[, .(Year, State,
+                       nci_nom  = Amount,
+                       deflator = ChainType_GDP_Deflator)])
+
+panel <- merge(panel,
+               soy[, .(Year, State, soy_receipts_nom = Amount)],
+               by = c("Year", "State"), all.x = TRUE)
+
+panel <- merge(panel,
+               dgp[, .(Year, State, govt_pay_nom = Amount)],
+               by = c("Year", "State"), all.x = TRUE)
+
+panel <- merge(panel,
+               mfp[, .(Year, State, mfp_nom = Amount)],
+               by = c("Year", "State"), all.x = TRUE)
+
+panel <- merge(panel,
+               treatment[, .(State, soy_share, treated_binary)],
+               by = "State", all.x = TRUE)
+
+# Real-dollar conversions (T1)
+panel[, `:=`(
+  nci_real          = nci_nom          / (deflator / 100),
+  soy_receipts_real = soy_receipts_nom / (deflator / 100),
+  govt_pay_real     = govt_pay_nom     / (deflator / 100),
+  mfp_real          = mfp_nom          / (deflator / 100)
+)]
+
+# DID variables (T3, T4)
+panel[, post             := as.integer(Year >= 2018)]
+panel[, soy_share_x_post := soy_share * post]
+
+cat("Final panel:", nrow(panel), "rows x", ncol(panel), "columns\n")
+cat("Unique state-years:", uniqueN(panel, by = c("Year", "State")), "\n")
+cat("States:", uniqueN(panel$State), "| Years:", uniqueN(panel$Year), "\n")
+```
+
+**Merge loss audit:**
+
+```{r merge_loss}
+data.table(
+  variable         = c("nci_real", "soy_receipts_real", "govt_pay_real",
+                       "mfp_real", "soy_share"),
+  n_present        = c(sum(!is.na(panel$nci_real)),
+                       sum(!is.na(panel$soy_receipts_real)),
+                       sum(!is.na(panel$govt_pay_real)),
+                       sum(!is.na(panel$mfp_real)),
+                       sum(!is.na(panel$soy_share))),
+  n_missing        = c(sum(is.na(panel$nci_real)),
+                       sum(is.na(panel$soy_receipts_real)),
+                       sum(is.na(panel$govt_pay_real)),
+                       sum(is.na(panel$mfp_real)),
+                       sum(is.na(panel$soy_share))),
+  expected         = c("0",
+                       "0 (structural zeros kept, not NAs)",
+                       "0",
+                       "~49 states x 10 pre-2018 years — MFP did not exist before 2018",
+                       "0")
+) |> kable(caption = "Post-merge missingness audit")
+```
+
+Any unexpected non-zero missing counts will be investigated and resolved before
+Section 3 analyses are run.
+
+---
+
+## (g) Filter and transformation summary
+
+### Filter log — sequential row counts for all three key series
+
+```{r filter_log}
+# Reconstruct cumulative filter steps from raw dt (unfiltered)
+raw_nci <- dt[key_prefix == "FI" & VariableDescriptionTotal == "Net cash income"]
+raw_soy <- dt[key_prefix == "CR" &
+                VariableDescriptionPart1 == "Soybeans" &
+                VariableDescriptionPart2 == "All"]
+raw_dgp <- dt[key_prefix == "GP" &
+                VariableDescriptionPart1 == "Government payments"]
+
+steps <- c(
+  "0. Raw series",
+  "1. Restrict to 2008–2024",
+  "2. Drop State == 'US'",
+  "3. Drop Alaska & Hawaii",
+  "4. Final analysis panel"
+)
+
+make_counts <- function(d) {
+  c(nrow(d),
+    nrow(d[Year >= 2008 & Year <= 2024]),
+    nrow(d[Year >= 2008 & Year <= 2024 & State != "US"]),
+    nrow(d[Year >= 2008 & Year <= 2024 & State != "US" &
+             !State %in% c("Alaska","Hawaii")]),
+    nrow(panel))
+}
+
+nci_counts <- make_counts(raw_nci)
+soy_counts <- make_counts(raw_soy)
+dgp_counts <- make_counts(raw_dgp)
+
+log_dt <- data.table(
+  step         = steps,
+  NCI_rows     = nci_counts,
+  NCI_dropped  = c(0L, diff(nci_counts) * -1L),
+  Soy_rows     = soy_counts,
+  Soy_dropped  = c(0L, diff(soy_counts) * -1L),
+  DGP_rows     = dgp_counts,
+  DGP_dropped  = c(0L, diff(dgp_counts) * -1L)
+)
+
+log_dt |> kable(caption = "Complete filter log — rows remaining (and dropped) at each step")
+```
+
+### Transformation log — no rows dropped
+
+| # | Transformation | Applied to | Reason |
+|---|---|---|---|
+| T1 | Nominal → real 2017 USD (÷ deflator/100) | `nci_real`, `soy_receipts_real`, `govt_pay_real`, `mfp_real` | Removes inflation drift; enables valid cross-year dollar comparisons over 2008–2024 |
+| T2 | Construct `soy_share` | Treatment intensity | 3-year pre-tariff (2015–2017) avg soybean ÷ crop receipts per state; pre-determined so it cannot be reverse-caused by the tariffs |
+| T3 | Construct `post` | DID indicator | 1 for Year ≥ 2018, 0 for Year ≤ 2017; marks tariff onset |
+| T4 | Construct `soy_share_x_post` | Continuous DID interaction | `soy_share × post`; coefficient in the regression is the DID estimand of interest |
+| T5 | Construct `treated_binary` | Binary treatment flag | Top-quartile soy_share = 1; bottom-quartile = 0; middle = NA (excluded from binary spec, retained in continuous spec) |
+
+---
+
+## Summary of the analysis-ready panel
+
+```{r final_summary}
+panel[, .(
+  n_state_years    = .N,
+  n_states         = uniqueN(State),
+  n_years          = uniqueN(Year),
+  year_range       = paste(min(Year), max(Year), sep = "–"),
+  n_pre_period     = sum(post == 0),
+  n_post_period    = sum(post == 1),
+  n_treated_binary = sum(treated_binary == 1, na.rm = TRUE),
+  n_control_binary = sum(treated_binary == 0, na.rm = TRUE),
+  n_middle_excl    = sum(is.na(treated_binary))
+)] |> t() |>
+  kable(col.names = "value", caption = "Analysis-ready panel at a glance")
+```
+
+```{r panel_preview}
+panel[order(State, Year)][1:12,
+  .(Year, State,
+    nci_real          = round(nci_real / 1e3),
+    soy_receipts_real = round(soy_receipts_real / 1e3),
+    govt_pay_real     = round(govt_pay_real / 1e3),
+    soy_share         = round(soy_share, 3),
+    post,
+    treated_binary)] |>
+  kable(caption = "First 12 rows of analysis panel (real 2017 $M)",
+        col.names = c("Year","State","NCI ($M)","Soy rcpts ($M)",
+                      "Govt pay ($M)","Soy share","Post","Treated"))
+```
+
+```{r save_panel}
+out_path <- here::here("data/analysis/panel_2008_2024.rds")
+if (!dir.exists(dirname(out_path))) dir.create(dirname(out_path), recursive = TRUE)
+saveRDS(panel, out_path)
+message("Analysis panel saved to: ", out_path)
+```
