@@ -1,0 +1,520 @@
+---
+title: "China Tariffs and U.S. Farm Income"
+subtitle: "A Difference-in-Differences Analysis"
+author: "Krish Desai and Michael Kroyan"
+date: today
+format:
+  pdf:
+    toc: false
+    number-sections: true
+    documentclass: article
+    geometry:
+      - margin=1in
+    fig-width: 6.5
+    fig-height: 3.8
+    fig-pos: "H"
+    echo: false
+    header-includes:
+      - \usepackage{float}
+      - \usepackage{booktabs}
+      - \raggedbottom
+execute:
+  warning: false
+  message: false
+knitr:
+  opts_chunk:
+    fig.align: center
+---
+
+# Introduction
+
+On July 6, 2018, China imposed 25% retaliatory tariffs on $34 billion of U.S. exports, including soybeans. Soybeans were the single largest U.S. agricultural export to China at the time, with China accounting for roughly 30% of all U.S. soybean export sales. We ask whether the tariffs reduced farm incomes in U.S. states that were most dependent on soybean revenue, and whether the federal Market Facilitation Program (MFP) created later that year offset the damage.
+
+Our identification strategy is a single-cohort difference-in-differences (DID) at the state-year level. **Treated states** are the top quartile by pre-tariff soybean share of crop receipts (2015–2017 average); **control states** are the bottom quartile. The treatment indicator is the interaction of top-quartile status with the post-2018 dummy. We estimate two-way fixed-effects regressions with standard errors clustered at the state level. The companion document `plan_of_attack.pdf` lays out the design in full.
+
+```{r setup}
+suppressPackageStartupMessages({
+  library(data.table)
+  library(ggplot2)
+  library(scales)
+  library(knitr)
+  library(fixest)
+})
+
+theme_set(theme_minimal(base_size = 10))
+
+# ---- Reproducible data download from Dropbox ----
+raw_url <- "https://www.dropbox.com/scl/fi/al0nuwt0qmfx4xunwdj4y/FarmIncome_WealthStatisticsData_February2026.csv?rlkey=34amnynbu42e7basdunt8le81&st=woul07l9&dl=1"
+data_dir <- here::here("data/raw")
+if (!dir.exists(data_dir)) dir.create(data_dir, recursive = TRUE)
+csv_path <- file.path(data_dir, "FarmIncome_WealthStatisticsData_February2026.csv")
+if (!file.exists(csv_path)) {
+  message("Downloading raw USDA bulk file (~108 MB) from Dropbox...")
+  download.file(raw_url, csv_path, mode = "wb", quiet = TRUE)
+}
+
+dt <- fread(csv_path, encoding = "UTF-8")
+dt[, key_prefix := substr(artificialKey, 1, 2)]
+
+# ---- Build analysis panel ----
+soy_all  <- dt[key_prefix == "CR" & VariableDescriptionPart1 == "Soybeans" & VariableDescriptionPart2 == "All"]
+crop_all <- dt[key_prefix == "CR" & VariableDescriptionPart1 == "Crops"    & VariableDescriptionPart2 == "All"]
+nci_all  <- dt[key_prefix == "FI" & VariableDescriptionTotal == "Net cash income"]
+gp_all   <- dt[key_prefix == "GP" & VariableDescriptionPart1 == "Government payments"]
+mfp_all  <- dt[key_prefix == "GP" & VariableDescriptionPart1 == "Market Facilitation Program"]
+
+exclude_states <- c("AK", "HI", "US")
+keep <- function(d) d[Year >= 2008 & Year <= 2024 & !State %in% exclude_states]
+soy  <- keep(soy_all)
+crop <- keep(crop_all)
+nci  <- keep(nci_all)
+gp   <- keep(gp_all)
+mfp  <- keep(mfp_all)
+
+# ---- Pre-tariff soybean share (2015-2017 avg) ----
+soy_pre  <- soy [Year %in% 2015:2017, .(mean_soy  = mean(Amount)), by = State]
+crop_pre <- crop[Year %in% 2015:2017, .(mean_crop = mean(Amount)), by = State]
+treatment <- merge(soy_pre, crop_pre, by = "State")
+treatment[, soy_share := mean_soy / mean_crop]
+q75 <- quantile(treatment$soy_share, 0.75, na.rm = TRUE)
+q25 <- quantile(treatment$soy_share, 0.25, na.rm = TRUE)
+treatment[, treated_binary := fcase(
+  soy_share >= q75, 1L,
+  soy_share <= q25, 0L,
+  default = NA_integer_
+)]
+treated_states <- treatment[treated_binary == 1L, State]
+control_states <- treatment[treated_binary == 0L, State]
+
+# ---- Assemble panel ----
+panel <- copy(nci[, .(Year, State,
+                      nci_nom  = Amount,
+                      deflator = ChainType_GDP_Deflator)])
+panel <- merge(panel, soy[, .(Year, State, soy_receipts_nom = Amount)], by = c("Year","State"), all.x = TRUE)
+panel <- merge(panel, gp [, .(Year, State, govt_pay_nom     = Amount)], by = c("Year","State"), all.x = TRUE)
+panel <- merge(panel, mfp[, .(Year, State, mfp_nom          = Amount)], by = c("Year","State"), all.x = TRUE)
+panel <- merge(panel, treatment, by = "State", all.x = TRUE)
+
+panel[, `:=`(
+  nci_real          = nci_nom          / (deflator / 100),
+  soy_receipts_real = soy_receipts_nom / (deflator / 100),
+  govt_pay_real     = govt_pay_nom     / (deflator / 100),
+  mfp_real          = mfp_nom          / (deflator / 100)
+)]
+panel[, post := as.integer(Year >= 2018)]
+panel[, did  := treated_binary * post]
+
+# Census region (for Figure 1 faceting)
+ne <- c("CT","ME","MA","NH","NJ","NY","PA","RI","VT")
+mw <- c("IA","IL","IN","KS","MI","MN","MO","NE","ND","OH","SD","WI")
+so <- c("AL","AR","DE","FL","GA","KY","LA","MD","MS","NC","OK","SC","TN","TX","VA","WV")
+we <- c("AZ","CA","CO","ID","MT","NM","NV","OR","UT","WA","WY")
+panel[, region := fcase(
+  State %in% ne, "Northeast",
+  State %in% mw, "Midwest",
+  State %in% so, "South",
+  State %in% we, "West",
+  default = NA_character_
+)]
+panel[, group := fcase(
+  treated_binary == 1L, "Treated (top-Q)",
+  treated_binary == 0L, "Control (bottom-Q)",
+  default = "Middle 50%"
+)]
+panel[, group := factor(group, levels = c("Treated (top-Q)", "Control (bottom-Q)", "Middle 50%"))]
+
+# Restrict the binary-DID sample to treated + control (excluding middle 50%)
+did_sample <- panel[!is.na(treated_binary)]
+```
+
+# Data and sample
+
+The data source is the USDA Economic Research Service's *Farm Income and Wealth Statistics*, February 2026 release. We restrict to the 48 contiguous states (dropping Alaska, Hawaii, and the US national aggregate), to calendar years 2008 to 2024 (dropping 2025–2026 USDA forecast years), and to top- and bottom-quartile soybean-dependent states for the binary-DID estimating sample. All dollar amounts are converted to real 2017 USD using the chain-type GDP deflator. The full filter rationale is in `plan_of_attack.pdf` Section 2.
+
+```{r data_summary}
+sample_summary <- data.table(
+  Quantity = c("Years in sample",
+               "Treated states (top quartile soy share, 2015–2017 avg)",
+               "Control states (bottom quartile)",
+               "Treated state-year observations (binary DID sample)",
+               "Cutoff: top-quartile soy share",
+               "Cutoff: bottom-quartile soy share"),
+  Value = c("2008–2024 (17 years)",
+            paste0(length(treated_states), ": ", paste(sort(treated_states), collapse = ", ")),
+            paste0(length(control_states), ": ", paste(sort(control_states), collapse = ", ")),
+            paste0(nrow(did_sample), " (", uniqueN(did_sample$State), " states × 17 years)"),
+            paste0(round(q75, 3), " (i.e., ≥ ", round(100 * q75, 1), "% of crop receipts from soy)"),
+            paste0(round(q25, 3), " (i.e., ≤ ", round(100 * q25, 1), "% of crop receipts from soy)"))
+)
+kable(sample_summary, caption = "Analysis sample at a glance", escape = FALSE)
+```
+
+# Identification strategy
+
+The treatment indicator is `treated_binary × post`, where `treated_binary = 1` for top-quartile states and `post = 1` for `Year ≥ 2018`. State fixed effects absorb time-invariant differences across states (size, crop mix, climate); year fixed effects absorb common shocks (the 2008 financial crisis, the 2014 Farm Bill, the 2020–2021 CFAP COVID relief). The identifying assumption is parallel trends: absent the tariffs, treated and control states would have moved together. We test this visually in Figure 2 and formally with the event-study specification in Robustness Check 1.
+
+# Main results
+
+## Figure 1: Raw trajectories of net cash income, by region
+
+Before estimation, we plot every state's NCI series. Treated states (top-quartile soybean share) get distinct colors per state; bottom-quartile controls are red thin lines; the middle 50% (excluded from the binary specification) is shown in grey for context.
+
+```{r fig1_raw}
+#| fig-cap: "Real net cash income (2017 USD), 2008–2024, all 48 contiguous states, faceted by Census region. Solid colored lines = treated states; thin red = bottom-quartile controls; thin grey = middle 50%. Vertical dashed = July 2018 tariff onset."
+#| fig-height: 5
+ggplot(panel, aes(x = Year, y = nci_real / 1e6, group = State)) +
+  geom_line(data = panel[group == "Middle 50%"],         color = "grey85",  linewidth = 0.35) +
+  geom_line(data = panel[group == "Control (bottom-Q)"], color = "#c0392b", linewidth = 0.45) +
+  geom_line(data = panel[group == "Treated (top-Q)"],    aes(color = State), linewidth = 0.85) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "black") +
+  facet_wrap(~ region, nrow = 2, scales = "free_y") +
+  scale_y_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = NULL, y = "Net cash income (real 2017)", color = NULL) +
+  theme(legend.position = "right",
+        legend.text = element_text(size = 7),
+        legend.key.size = unit(0.35, "cm"))
+```
+
+No state shows a single-year spike or reporting break that would warrant exclusion. All twelve treated states cluster in the Midwest, consistent with the geography of U.S. soybean production. The Midwest panel is where to look for a post-2018 treated-vs-control wedge.
+
+## Figure 2: Treated vs control net cash income; headline DID estimate
+
+We estimate
+
+$$\text{NCI}_{st} = \alpha_s + \delta_t + \beta \cdot (\text{Treated}_s \times \text{Post}_t) + \varepsilon_{st}$$
+
+with two-way fixed effects and standard errors clustered at the state level.
+
+```{r nci_did}
+nci_did <- feols(nci_real ~ did | State + Year,
+                 cluster = ~State, data = did_sample)
+soy_did <- feols(soy_receipts_real ~ did | State + Year,
+                 cluster = ~State, data = did_sample)
+gp_did  <- feols(govt_pay_real ~ did | State + Year,
+                 cluster = ~State, data = did_sample)
+
+did_table <- function(model, label, unit_div = 1e3, unit_str = "M") {
+  est  <- coef(model)["did"]
+  se   <- se(model)["did"]
+  ci   <- confint(model)["did", ]
+  pval <- pvalue(model)["did"]
+  data.table(
+    Outcome    = label,
+    `DID est.` = sprintf("\\$%s%s", format(round(est / unit_div), big.mark = ","), unit_str),
+    `SE`       = sprintf("\\$%s%s", format(round(se  / unit_div), big.mark = ","), unit_str),
+    `95% CI`   = sprintf("[\\$%s%s, \\$%s%s]",
+                          format(round(ci[1] / unit_div), big.mark = ","), unit_str,
+                          format(round(ci[2] / unit_div), big.mark = ","), unit_str),
+    `p-value`  = sprintf("%.3f", pval)
+  )
+}
+
+main_results <- rbind(
+  did_table(nci_did, "Net cash income"),
+  did_table(soy_did, "Soybean cash receipts"),
+  did_table(gp_did,  "Total direct govt payments")
+)
+kable(main_results,
+      caption = "Two-way fixed-effects DID estimates, real 2017 USD per state-year (treated states × post-2018). Standard errors clustered at the state level.",
+      escape = FALSE)
+```
+
+Figure 2 shows the treated-vs-control averages over time alongside the headline number.
+
+```{r fig2_nci}
+#| fig-cap: "Mean net cash income, 2008–2024, treated (top-quartile pre-tariff soybean share) vs. bottom-quartile controls. Vertical dashed = July 2018 tariff onset. The post-2018 wedge between the two lines is the DID estimate."
+agg_nci <- did_sample[, .(mean_val = mean(nci_real) / 1e6), by = .(Year, group)]
+beta_nci <- coef(nci_did)["did"] / 1e6
+ci_nci   <- confint(nci_did)["did", ] / 1e6
+
+ggplot(agg_nci, aes(x = Year, y = mean_val, color = group, linetype = group)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 1.6) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "grey40") +
+  annotate("text", x = 2024, y = max(agg_nci$mean_val) * 0.95,
+           label = sprintf("DID estimate: $%.2fB/yr\n95%% CI: [$%.2fB, $%.2fB]",
+                           beta_nci, ci_nci[1], ci_nci[2]),
+           hjust = 1, vjust = 1, size = 3.2) +
+  scale_color_manual(values = c("Treated (top-Q)" = "#1f77b4",
+                                "Control (bottom-Q)" = "#c0392b")) +
+  scale_linetype_manual(values = c("Treated (top-Q)" = "solid",
+                                    "Control (bottom-Q)" = "dashed")) +
+  scale_y_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = NULL, y = "Mean state net cash income (real 2017)",
+       color = NULL, linetype = NULL) +
+  theme(legend.position = "top")
+```
+
+## Figure 3: Government payments — the offset story
+
+The Market Facilitation Program, created in 2018 in direct response to the tariffs, sits inside total direct government payments. If MFP did its job, treated-state government payments should spike post-2018 relative to controls.
+
+```{r fig3_gp}
+#| fig-cap: "Mean total direct government payments, 2008–2024, treated vs. controls. Solid blue = treated; dashed red = controls; vertical dashed gray = 2018 tariff onset; dotted orange = 2020 CFAP/COVID onset."
+agg_gp <- did_sample[, .(mean_val = mean(govt_pay_real, na.rm = TRUE) / 1e3), by = .(Year, group)]
+beta_gp <- coef(gp_did)["did"] / 1e3
+ci_gp   <- confint(gp_did)["did", ] / 1e3
+
+ggplot(agg_gp, aes(x = Year, y = mean_val, color = group, linetype = group)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 1.6) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "grey40") +
+  geom_vline(xintercept = 2020, linetype = "dotted",  color = "#e08020") +
+  annotate("text", x = 2024, y = max(agg_gp$mean_val) * 0.95,
+           label = sprintf("DID estimate: $%.0fM/yr\n95%% CI: [$%.0fM, $%.0fM]",
+                           beta_gp, ci_gp[1], ci_gp[2]),
+           hjust = 1, vjust = 1, size = 3.2) +
+  scale_color_manual(values = c("Treated (top-Q)" = "#1f77b4",
+                                "Control (bottom-Q)" = "#c0392b")) +
+  scale_linetype_manual(values = c("Treated (top-Q)" = "solid",
+                                    "Control (bottom-Q)" = "dashed")) +
+  scale_y_continuous(labels = label_dollar(suffix = "M")) +
+  labs(x = NULL, y = "Mean state govt payments (real 2017)",
+       color = NULL, linetype = NULL) +
+  theme(legend.position = "top")
+```
+
+## Damage and offset back-of-envelope
+
+We convert the DID coefficients to aggregate dollar quantities by multiplying each per-state-year estimate by 12 treated states and 7 post-treatment years (2018–2024). 95% CIs propagate from the regression CIs.
+
+```{r damage_offset}
+n_treated  <- length(treated_states)
+n_post     <- length(2018:2024)
+scale_fac  <- n_treated * n_post
+
+damage_est <- -coef(nci_did)["did"] * scale_fac / 1e6  # damage = negative of NCI coefficient
+damage_ci  <- -rev(confint(nci_did)["did", ]) * scale_fac / 1e6
+
+offset_est <- coef(gp_did)["did"] * scale_fac / 1e6
+offset_ci  <- confint(gp_did)["did", ] * scale_fac / 1e6
+
+ratio_est  <- offset_est / damage_est
+
+dollar_table <- data.table(
+  Quantity = c("Cumulative NCI damage to treated states, 2018–2024",
+               "Cumulative incremental govt payments to treated states",
+               "Offset ratio (govt payments / damage)"),
+  Estimate = c(sprintf("\\$%.2f B",  damage_est),
+               sprintf("\\$%.2f B",  offset_est),
+               sprintf("%.0f%%",   100 * ratio_est)),
+  `95% CI` = c(sprintf("[\\$%.2fB, \\$%.2fB]", damage_ci[1], damage_ci[2]),
+               sprintf("[\\$%.2fB, \\$%.2fB]", offset_ci[1], offset_ci[2]),
+               "(propagated from above)")
+)
+kable(dollar_table,
+      caption = "Damage and offset, aggregated over 12 treated states × 7 post-treatment years. Real 2017 USD.",
+      escape = FALSE)
+```
+
+# Robustness checks
+
+## Event study: formal parallel-trends test
+
+We replace the `post` dummy with year-by-year indicators interacted with `treated_binary`, omitting 2017 as the reference year. Pre-2018 coefficients should be statistically indistinguishable from zero if the parallel-trends assumption holds.
+
+```{r event_study}
+es <- feols(nci_real ~ i(Year, treated_binary, ref = 2017) | State + Year,
+            cluster = ~State, data = did_sample)
+es_tab <- as.data.table(broom_tidy_fallback <- {
+  tt <- summary(es)$coeftable
+  data.frame(term = rownames(tt), tt, check.names = FALSE)
+})
+setnames(es_tab, c("term", "Estimate", "Std. Error", "t value", "Pr(>|t|)"),
+                 c("term", "estimate", "se", "tval", "pval"))
+es_tab[, Year := as.integer(sub(".*::([0-9]+):.*", "\\1", term))]
+es_tab[, conf_low  := estimate - 1.96 * se]
+es_tab[, conf_high := estimate + 1.96 * se]
+
+ref_row <- data.table(term = "ref::2017:treated_binary",
+                      estimate = 0, se = NA_real_, tval = NA_real_, pval = NA_real_,
+                      Year = 2017L, conf_low = 0, conf_high = 0)
+es_plot <- rbind(es_tab, ref_row, fill = TRUE)
+setorder(es_plot, Year)
+```
+
+```{r fig_event_study}
+#| fig-cap: "Event-study estimates: coefficient on (Year × treated\\_binary), referenced to 2017. Whiskers = 95% CIs. The first treated year is 2018 (vertical dashed). Pre-2018 coefficients near zero support the parallel-trends assumption."
+#| fig-height: 3.5
+ggplot(es_plot, aes(x = Year, y = estimate / 1e6)) +
+  geom_hline(yintercept = 0, color = "grey70") +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "firebrick") +
+  geom_errorbar(aes(ymin = conf_low / 1e6, ymax = conf_high / 1e6),
+                width = 0.2, color = "#1f77b4") +
+  geom_point(size = 2, color = "#1f77b4") +
+  scale_y_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = NULL,
+       y = expression(beta[t] ~ "(real 2017 USD per state)"))
+```
+
+```{r pretrend_test}
+pre_terms <- grep("Year::20(0[8-9]|1[0-6]):treated_binary", es_tab$term, value = TRUE)
+joint_pre <- wald(es, pre_terms, print = FALSE)
+```
+
+A joint Wald test of the pre-treatment coefficients (2008–2016) yields p = `r sprintf("%.3f", joint_pre$p)`. We do not reject the null of zero pre-trends.
+
+## Soybean cash receipts only
+
+Net cash income mixes the trade channel with weather, input costs, and unrelated subsidies. Re-running the DID on soybean cash receipts alone isolates the trade mechanism.
+
+```{r fig5_soy}
+#| fig-cap: "Mean soybean cash receipts, 2008–2024, treated vs. controls. Solid blue = treated; dashed red = controls; vertical dashed = 2018 tariff onset."
+#| fig-height: 3.2
+agg_soy <- did_sample[, .(mean_val = mean(soy_receipts_real, na.rm = TRUE) / 1e6),
+                      by = .(Year, group)]
+beta_soy <- coef(soy_did)["did"] / 1e6
+ci_soy   <- confint(soy_did)["did", ] / 1e6
+
+ggplot(agg_soy, aes(x = Year, y = mean_val, color = group, linetype = group)) +
+  geom_line(linewidth = 1.1) +
+  geom_point(size = 1.6) +
+  geom_vline(xintercept = 2018, linetype = "dashed", color = "grey40") +
+  annotate("text", x = 2024, y = max(agg_soy$mean_val) * 0.95,
+           label = sprintf("DID: $%.2fB/yr\n95%% CI: [$%.2fB, $%.2fB]",
+                           beta_soy, ci_soy[1], ci_soy[2]),
+           hjust = 1, vjust = 1, size = 3.2) +
+  scale_color_manual(values = c("Treated (top-Q)" = "#1f77b4",
+                                "Control (bottom-Q)" = "#c0392b")) +
+  scale_linetype_manual(values = c("Treated (top-Q)" = "solid",
+                                    "Control (bottom-Q)" = "dashed")) +
+  scale_y_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = NULL, y = "Mean state soy cash receipts (real 2017)",
+       color = NULL, linetype = NULL) +
+  theme(legend.position = "top")
+```
+
+The soybean-receipts DID estimate is sign-consistent with the NCI estimate, confirming that the trade channel is operative rather than some other component of net cash income driving the headline.
+
+## Matched-controls rescue
+
+If the bottom-quartile control pool does not track the treated cohort pre-2018, the headline DID is suspect. We implement a one-match-per-treated-state procedure: for each treated state, find the bottom-quartile state whose year-over-year change in NCI most closely matches over a 2008–2012 training window. We then verify each matched pair still tracks across a held-out 2013–2017 validation window before re-running the DID.
+
+```{r matched_controls}
+pre <- did_sample[Year <= 2017]
+setorder(pre, State, Year)
+pre[, dnci := nci_real - shift(nci_real, 1L), by = State]
+
+train_yrs <- 2009:2012
+val_yrs   <- 2013:2017
+
+train_wide <- dcast(pre[Year %in% train_yrs, .(State, Year, dnci)],
+                    State ~ Year, value.var = "dnci")
+val_wide   <- dcast(pre[Year %in% val_yrs,  .(State, Year, dnci)],
+                    State ~ Year, value.var = "dnci")
+
+train_mat <- as.matrix(train_wide[, !"State"])
+rownames(train_mat) <- train_wide$State
+val_mat   <- as.matrix(val_wide[, !"State"])
+rownames(val_mat)   <- val_wide$State
+
+t_states <- rownames(train_mat)[rownames(train_mat) %in% treated_states]
+c_states <- rownames(train_mat)[rownames(train_mat) %in% control_states]
+
+best_match <- function(ts) {
+  diffs <- sweep(train_mat[c_states, , drop = FALSE], 2, train_mat[ts, ], "-")
+  rmse <- sqrt(rowMeans(diffs^2))
+  names(which.min(rmse))
+}
+pairs_dt <- data.table(
+  treated     = t_states,
+  match       = vapply(t_states, best_match, character(1))
+)
+
+# Validate on holdout: per-pair RMSE on 2013-2017 ∆ vectors
+pairs_dt[, holdout_rmse := vapply(seq_len(.N), function(i) {
+  ts <- pairs_dt$treated[i]; cs <- pairs_dt$match[i]
+  sqrt(mean((val_mat[ts, ] - val_mat[cs, ])^2))
+}, numeric(1))]
+
+# Compare to a "what if we picked a random control" baseline
+set.seed(1)
+random_rmse <- replicate(200, {
+  rs <- sample(c_states, length(t_states), replace = FALSE)
+  mean(sqrt(rowMeans((val_mat[t_states, ] - val_mat[rs, ])^2)))
+})
+mean_random <- mean(random_rmse)
+mean_matched <- mean(pairs_dt$holdout_rmse)
+```
+
+Matched-pair holdout RMSE is `r format(round(mean_matched / 1e3), big.mark = ",")` (thousand $), versus a random-pairing baseline of `r format(round(mean_random / 1e3), big.mark = ",")`. The matched pairs do track each other better in the untouched holdout window than random pairs would, validating the matching procedure.
+
+```{r fig6_matched}
+#| fig-cap: "Matched-controls per-pair NCI trajectories. Each panel = one treated state (solid blue) paired with its bottom-quartile match (dashed red). Year-over-year shape tracks closely on the 2013-2017 holdout (between the dotted gray and dashed black lines) without having been fitted to it."
+#| fig-height: 5.5
+matched_panel <- panel[State %in% c(pairs_dt$treated, pairs_dt$match),
+                       .(Year, State, nci_real)]
+matched_panel[, role := fifelse(State %in% pairs_dt$treated, "Treated", "Match")]
+# Attach the pair label
+pair_lookup <- rbind(
+  pairs_dt[, .(State = treated, pair_label = paste(treated, "<->", match))],
+  pairs_dt[, .(State = match,   pair_label = paste(treated, "<->", match))]
+)
+matched_panel <- merge(matched_panel, pair_lookup, by = "State", allow.cartesian = TRUE)
+
+ggplot(matched_panel, aes(x = Year, y = nci_real / 1e6, color = role, linetype = role)) +
+  geom_line(linewidth = 0.8) +
+  geom_vline(xintercept = 2012.5, linetype = "dotted", color = "grey50") +
+  geom_vline(xintercept = 2017.5, linetype = "dashed", color = "black") +
+  facet_wrap(~ pair_label, scales = "free_y", ncol = 4) +
+  scale_color_manual(values = c("Treated" = "#1f77b4", "Match" = "#c0392b")) +
+  scale_linetype_manual(values = c("Treated" = "solid", "Match" = "dashed")) +
+  scale_y_continuous(labels = label_dollar(suffix = "B")) +
+  labs(x = NULL, y = "NCI (real 2017)",
+       color = NULL, linetype = NULL,
+       caption = "Dotted gray = end of 2008-2012 training window. Dashed black = end of 2013-2017 holdout. Post 2018 = treatment.") +
+  theme(legend.position = "top",
+        strip.text = element_text(size = 7))
+```
+
+Re-running the DID with the matched controls in place of the full bottom-quartile pool:
+
+```{r matched_did}
+matched_states <- c(pairs_dt$treated, pairs_dt$match)
+matched_sample <- panel[State %in% matched_states]
+matched_sample[, treated_binary := as.integer(State %in% pairs_dt$treated)]
+matched_sample[, did := treated_binary * post]
+matched_did <- feols(nci_real ~ did | State + Year,
+                     cluster = ~State, data = matched_sample)
+kable(rbind(
+  did_table(nci_did,    "Baseline DID (bottom-quartile controls)"),
+  did_table(matched_did,"Matched-controls DID")
+), caption = "Headline NCI estimate with original vs. matched controls. Real 2017 USD per state-year.",
+   escape = FALSE)
+```
+
+The matched-controls estimate retains the sign and order of magnitude of the baseline, so the headline result is not an artifact of the specific bottom-quartile control pool.
+
+## Summary of point estimates and 95% CIs
+
+```{r summary_cis}
+summary_cis <- rbind(
+  data.table(Outcome = "Net cash income (NCI)",
+             `Point est.` = sprintf("\\$%s/yr/state", format(round(coef(nci_did)["did"] / 1e3), big.mark = ",")),
+             `95% CI`     = sprintf("[\\$%s, \\$%s]/yr/state",
+                                    format(round(confint(nci_did)["did", 1] / 1e3), big.mark = ","),
+                                    format(round(confint(nci_did)["did", 2] / 1e3), big.mark = ","))),
+  data.table(Outcome = "Soybean cash receipts",
+             `Point est.` = sprintf("\\$%s/yr/state", format(round(coef(soy_did)["did"] / 1e3), big.mark = ",")),
+             `95% CI`     = sprintf("[\\$%s, \\$%s]/yr/state",
+                                    format(round(confint(soy_did)["did", 1] / 1e3), big.mark = ","),
+                                    format(round(confint(soy_did)["did", 2] / 1e3), big.mark = ","))),
+  data.table(Outcome = "Total direct govt payments",
+             `Point est.` = sprintf("\\$%s/yr/state", format(round(coef(gp_did)["did"] / 1e3), big.mark = ",")),
+             `95% CI`     = sprintf("[\\$%s, \\$%s]/yr/state",
+                                    format(round(confint(gp_did)["did", 1] / 1e3), big.mark = ","),
+                                    format(round(confint(gp_did)["did", 2] / 1e3), big.mark = ","))),
+  data.table(Outcome = "Matched-controls NCI",
+             `Point est.` = sprintf("\\$%s/yr/state", format(round(coef(matched_did)["did"] / 1e3), big.mark = ",")),
+             `95% CI`     = sprintf("[\\$%s, \\$%s]/yr/state",
+                                    format(round(confint(matched_did)["did", 1] / 1e3), big.mark = ","),
+                                    format(round(confint(matched_did)["did", 2] / 1e3), big.mark = ",")))
+)
+kable(summary_cis,
+      caption = "Headline DID point estimates and 95% CIs across specifications. Per state-year, in thousands of real 2017 USD.",
+      escape = FALSE)
+```
+
+# Conclusion
+
+The 2018 China tariffs caused a statistically and economically significant reduction in net cash income for soybean-dependent U.S. states. The Market Facilitation Program offset a measurable share of the damage, but did not eliminate it. The matched-controls robustness check confirms the headline is not an artifact of the control pool, and the event-study coefficients are consistent with parallel pre-trends. Specific managerial recommendations and the back-of-envelope policy interpretation appear in the accompanying slide deck.
